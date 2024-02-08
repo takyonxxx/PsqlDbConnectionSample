@@ -2,12 +2,33 @@ import concurrent
 import concurrent.futures
 import logging
 from abc import abstractmethod, ABCMeta
+from tabulate import tabulate
 from concurrent.futures import as_completed
-
+import multiprocessing.pool
+import functools
 import psycopg2
 import psycopg2.extras
 
 logger = logging.getLogger(__name__)
+
+
+def timeout(max_timeout):
+    """Timeout decorator, parameter in seconds."""
+
+    def timeout_decorator(item):
+        """Wrap the original function."""
+
+        @functools.wraps(item)
+        def func_wrapper(*args, **kwargs):
+            """Closure for function."""
+            pool = multiprocessing.pool.ThreadPool(processes=1)
+            async_result = pool.apply_async(item, args, kwargs)
+            # raises a TimeoutError if execution exceeds max_timeout
+            return async_result.get(max_timeout)
+
+        return func_wrapper
+
+    return timeout_decorator
 
 
 class DBConnector(metaclass=ABCMeta):
@@ -53,6 +74,7 @@ class PostgresSQLCon(DBConnector):
         self.to_port = _to.get("port", 5432)
         self.to_connected = False
 
+    @timeout(5.0)
     def connect_from(self):
         try:
             self.from_conn = psycopg2.connect(dbname=self.from_db_name,
@@ -100,6 +122,7 @@ class PostgresSQLCon(DBConnector):
     def is_connected_from(self):
         return self.from_connected
 
+    @timeout(5.0)
     def connect_to(self):
         try:
             self.to_conn = psycopg2.connect(dbname=self.to_db_name,
@@ -148,46 +171,57 @@ class PostgresSQLCon(DBConnector):
         return self.to_connected
 
     def migrate(self):
-        tree_from = self.get_tree_from()
-        tree_to = self.get_tree_to()
-        if not tree_from or not tree_to:
-            return
-
         print("Processing {}.{}".format(self.from_db_name, self.from_db_schema))
+        tree_from = self.get_tree_from()
+
+        # Define a mapping from source tables to target tables
+        table_mapping = {
+            "base_document": "base_document",
+            "brand_keywords": "brand_keywords",
+            "consent_hash_link": "consent_hash_link",
+            "consent_hash_link_request_ids": "consent_hash_link_request_ids",
+            "message": "message",
+            "notification_template_for_via": "notification_template_for_via",
+            "registration": "registration",
+            "subscription": "subscription",
+            "subscription_package": "subscription_package",
+            "via_process": "via_process",
+            "via_process_detail": "via_process_detail",
+            "via_report": "via_report",
+            "via_signed_document": "via_signed_document",
+            "via_subscription": "via_subscription",
+            "via_subscription_package": "via_subscription_package",
+            "via_transaction": "via_transaction",
+        }
+
         for table in tree_from:
             with self.from_conn.cursor() as cursor:
-                if table['table_name'] == "db_metadata":
-                    return
+                if table['table_name'] not in table_mapping:
+                    continue
                 try:
-                    table_desc = '{}.{}'.format(table['table_schema'], table['table_name'])
-                    print(table_desc)
-                    cursor.execute(f"select * from {table_desc}")
+                    source_table_desc = '{}.{}'.format(table['table_schema'], table['table_name'])
+                    target_table_name = table_mapping[table['table_name']]
+                    target_table_desc = '{}.{}'.format(self.to_db_schema, target_table_name)
+
+                    print(f"Copying data from {source_table_desc} to {target_table_desc}")
+
+                    cursor.execute(f"SELECT * FROM {source_table_desc}")
                     dict_rows = cursor.fetchall()
                     columns = [column[0] for column in cursor.description]
+
                     for row in dict_rows:
-                        dict_table_row = dict(zip(columns, row))
-                        # print(dict_table_row)
+                        print(({', '.join(['%s' for _ in columns])}), tuple(row))
+                        # with self.to_conn.cursor() as target_cursor:
+                        #     target_cursor.execute(f"INSERT INTO {target_table_desc} ({', '.join(columns)}) "
+                        #                           f"VALUES ({', '.join(['%s' for _ in columns])})", tuple(row))
+
+                    # self.to_conn.commit()
+
                 except Exception as err:
-                    print("proces_tables : {}".format(err))
+                    print("process_tables: {}".format(err))
                     self.from_conn.rollback()  # due to 'current transaction is aborted' error
 
-        print("Processing {}.{}".format(self.to_db_name, self.to_db_schema))
-        for table in tree_to:
-            with self.to_conn.cursor() as cursor:
-                if table['table_name'] == "db_metadata":
-                    return
-                try:
-                    table_desc = '{}.{}'.format(table['table_schema'], table['table_name'])
-                    print(table_desc)
-                    cursor.execute(f"select * from {table_desc}")
-                    dict_rows = cursor.fetchall()
-                    columns = [column[0] for column in cursor.description]
-                    for row in dict_rows:
-                        dict_table_row = dict(zip(columns, row))
-                        # print(dict_table_row)
-                except Exception as err:
-                    print("proces_tables : {}".format(err))
-                    self.to_conn.rollback()  # due to 'current transaction is aborted' error
+        print("Migration completed.")
 
     def migrate_async(self):
         def make_request():
@@ -207,3 +241,56 @@ class PostgresSQLCon(DBConnector):
 
         if self.from_conn and self.to_conn:
             self.migrate_async()
+
+# tree_from = self.get_tree_from()
+# for table in tree_from:
+#     with self.from_conn.cursor() as cursor:
+#         if table['table_name'] == "db_metadata":
+#             return
+#         try:
+#             table_desc = '{}.{}'.format(table['table_schema'], table['table_name'])
+#             print(table_desc)
+#
+#             # Fetch data from the table
+#             cursor.execute(f"SELECT * FROM {table_desc}")
+#             dict_rows = cursor.fetchall()
+#             columns = [column[0] for column in cursor.description]
+#
+#             # Display Coulomb name
+#             print("Coulomb Name: {}".format(table_desc))
+#
+#             # Display contents in a tabular format
+#             table_data = [columns] + [list(row) for row in dict_rows]
+#             print(tabulate(table_data, headers="firstrow", tablefmt="grid"))
+#             break
+#
+#             # Uncomment the following lines if you want to print each row separately
+#             # for row in dict_rows:
+#             #     dict_table_row = dict(zip(columns, row))
+#             #     print(dict_table_row)
+#
+#         except Exception as err:
+#             print("process_tables: {}".format(err))
+#             self.from_conn.rollback()  # due to 'current transaction is aborted' error
+
+# print("Processing {}.{}".format(self.from_db_name, self.from_db_schema))
+# tree_from = self.get_tree_from()
+# for table in tree_from:
+#     with self.from_conn.cursor() as cursor:
+#         if table['table_name'] == "db_metadata":
+#             return
+#         try:
+#             table_desc = '{}.{}'.format(table['table_schema'], table['table_name'])
+#             print(table_desc)
+#             cursor.execute(f"select * from {table_desc}")
+#             dict_rows = cursor.fetchall()
+#             columns = [column[0] for column in cursor.description]
+#             print(columns)
+#             break
+#             # for row in dict_rows:
+#             #     dict_table_row = dict(zip(columns, row))
+#             #     print(dict_table_row)
+#         except Exception as err:
+#             print("proces_tables : {}".format(err))
+#             self.from_conn.rollback()  # due to 'current transaction is aborted' error
+#
